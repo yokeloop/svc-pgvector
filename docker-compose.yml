@@ -1,0 +1,118 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# svc-pgvector — self-hosted vector store, deployed from git via Dokploy.
+#
+#   • `connector` (BerriAI litellm-pgvector) exposes an OpenAI Vector Stores API
+#     over `db` (Postgres + pgvector). It is the ONLY thing clients talk to —
+#     both LiteLLM RAG and direct SDK apps. See CONTEXT.md for the glossary and
+#     docs/adr/0001 for why this is its own repo.
+#   • HTTP is exposed via the Traefik labels below (host ${SERVICE_DOMAIN}),
+#     NOT a `ports:` mapping. One routing method only — these labels, never the
+#     Dokploy Domains tab (it guesses port 3000 → duplicate routers / 502).
+#   • NO host ports at all: `db` is private to the stack (`internal` network),
+#     exclusively the connector's. Reach it with `docker exec <db> psql ...`.
+#   • Embeddings are computed by calling the LiteLLM proxy
+#     (EMBEDDING__BASE_URL=${EMBEDDING_BASE_URL}, e.g. http://litellm:4000) — so
+#     litellm must be up. Provider keys + token metering stay centralised there.
+#   • Image tags/digests are pinned. Everything machine-specific (domain,
+#     secrets, the litellm URL) comes from ${VAR} set in Dokploy, never here.
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  connector:
+    # litellm-pgvector publishes NO public image — so we vendor its source under
+    # connector/ (pinned to upstream commit b553f84; see connector/VENDOR.md) and
+    # build it here. connector/entrypoint.sh ensures the pgvector extension +
+    # Prisma schema on first boot. ADR-0001.
+    build: ./connector
+    restart: unless-stopped
+
+    expose:
+      - "8000"                     # connector port (uvicorn --port 8000, hardcoded upstream)
+
+    environment:
+      # Built from the POSTGRES_* vars below → no separate DATABASE_URL in Dokploy.
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      HOST: "0.0.0.0"
+      PORT: "8000"                 # informational only — uvicorn port is hardcoded in the image
+      # Auth — the ONLY thing between the public internet and the vector store.
+      SERVER_API_KEY: ${SERVER_API_KEY}
+      # Embeddings via the LiteLLM proxy (machine-agnostic: the real URL is set in
+      # Dokploy, in-cluster typically http://litellm:4000). litellm must be live.
+      EMBEDDING__MODEL: ${EMBEDDING_MODEL}
+      EMBEDDING__BASE_URL: ${EMBEDDING_BASE_URL}
+      EMBEDDING__API_KEY: ${EMBEDDING_API_KEY}        # a LiteLLM virtual/master key
+      EMBEDDING__DIMENSIONS: ${EMBEDDING_DIMENSIONS}  # must match the model (e.g. 1536)
+
+    # Host has no swap — cap memory so a spike can't OOM the box. TODO: tune.
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+    healthcheck:
+      # /health is defined in connector/main.py → {"status":"healthy"}.
+      test:
+        - CMD-SHELL
+        - python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+    # Traefik routing — Dokploy does NOT auto-wire Compose, so the labels live here.
+    # Host comes from ${SERVICE_DOMAIN} (Dokploy env) → blueprint stays machine-agnostic.
+    # websecure's default certResolver issues the Let's Encrypt cert. SERVICE_NAME
+    # must be unique per machine.
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.${SERVICE_NAME}.rule=Host(`${SERVICE_DOMAIN}`)
+      - traefik.http.routers.${SERVICE_NAME}.entrypoints=websecure
+      - traefik.http.routers.${SERVICE_NAME}.tls.certresolver=letsencrypt
+      - traefik.http.routers.${SERVICE_NAME}.service=${SERVICE_NAME}
+      - traefik.http.services.${SERVICE_NAME}.loadbalancer.server.port=8000
+      # HTTP → HTTPS redirect
+      - traefik.http.routers.${SERVICE_NAME}-web.rule=Host(`${SERVICE_DOMAIN}`)
+      - traefik.http.routers.${SERVICE_NAME}-web.entrypoints=web
+      - traefik.http.routers.${SERVICE_NAME}-web.service=${SERVICE_NAME}
+      - traefik.http.routers.${SERVICE_NAME}-web.middlewares=${SERVICE_NAME}-redirect
+      - traefik.http.middlewares.${SERVICE_NAME}-redirect.redirectscheme.scheme=https
+
+    networks:
+      dokploy-network:               # Traefik + sibling svc-* reach the connector here
+        aliases:
+          - ${SERVICE_NAME}          # stable, unique in-cluster name → http://${SERVICE_NAME}:8000
+      internal: {}                   # reaches db here
+
+  db:
+    # pgvector/pgvector ships Postgres + the `vector` extension. Pin a versioned
+    # tag, not the rolling `pg16`. TODO: confirm the latest pgvector release tag.
+    image: pgvector/pgvector:0.8.0-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    # No `ports:` — the db is exclusively the connector's and stays private to the
+    # stack. The connector reaches it as `db:5432` over `internal`; for manual
+    # access use `docker exec <db> psql ...`.
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    networks:
+      - internal                     # private — off dokploy-network, no host port
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  db-data:
+
+networks:
+  dokploy-network:
+    external: true                   # created by Dokploy — do not redefine
+  internal:                          # private: db, off dokploy-network
