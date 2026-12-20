@@ -76,3 +76,5 @@ Knowledge Bases (RAG)") pointing at this connector
 - [ ] `EMBEDDING_DIMENSIONS` = `1536` (hardcoded in `connector/prisma/schema.prisma`).
 - [ ] Deployed; only `443` public (no Postgres host port); Vector Store
       registered in the LiteLLM UI.
+
+The code in `connector/` is vendored from BerriAI/litellm-pgvector and keeps its own license, see `connector/LICENSE`.
